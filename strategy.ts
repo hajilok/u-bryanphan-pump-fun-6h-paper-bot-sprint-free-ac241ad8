@@ -133,6 +133,7 @@ export const DEFAULT_PARAMS: StrategyParams = {
 const MIN_QUAL_BUY_LAMPORTS = 10_000_000n;
 const MIN_ORDER_LAMPORTS = 12_000_000n;
 const MIN_ADD_LAMPORTS = 15_000_000n;
+const MIN_CASH_RESERVE_LAMPORTS = 50_000_000n;
 const RESERVE_CAP_MARGIN_NUM = 95n;
 const RESERVE_CAP_MARGIN_DEN = 100n;
 const FALLBACK_CURVE_FEE_BPS = 125n;
@@ -382,6 +383,17 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
             c.histHead = 0;
           }
           touched.add(e.mint);
+        } else if (e.event === 'CompleteEvent') {
+          // Release per-wallet maps once a curve completes (it can never be traded again)
+          const c = coins.get(e.mint);
+          if (c !== undefined) {
+            c.earlyUsers.clear();
+            c.earlyBal.clear();
+            c.holderBal.clear();
+            c.orgBuyers.clear();
+            c.hist = [];
+            c.histHead = 0;
+          }
         }
       }
 
@@ -492,7 +504,7 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
             const reserveCap = (state.maxBuyLamports(mint) * RESERVE_CAP_MARGIN_NUM) / RESERVE_CAP_MARGIN_DEN;
             const remainingLamports = BigInt(Math.floor((targetPositionSol - costSol) * 1e9));
             const amount = remainingLamports < reserveCap ? remainingLamports : reserveCap;
-            if (amount >= MIN_ADD_LAMPORTS && freeCash >= amount + txFee) {
+            if (amount >= MIN_ADD_LAMPORTS && freeCash >= amount + txFee + MIN_CASH_RESERVE_LAMPORTS) {
               orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: P.buySlippageBps });
               freeCash -= amount + txFee;
               totalCostSol += Number(amount) / 1e9;
@@ -503,9 +515,21 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
       }
 
       // 5. Evaluate touched coins for new dual-engine entries
+      const elapsedSecs =
+        firstBlockTime !== null && lastBlockTime !== null
+          ? Math.max(0, lastBlockTime - firstBlockTime)
+          : Math.max(0, (slot - firstSlot) * 0.4);
+      const dueCoins = Math.floor(P.targetQualCoins * Math.min(1, elapsedSecs / P.paceWindowSecs));
+      let inFlightQual = 0;
+      for (const pm of posMeta.values()) {
+        if (pm.targetSol >= 0.0105) inFlightQual++;
+      }
+      const reserveProbeSlot =
+        elapsedSecs >= 12_000 && dueCoins - (qualifiedCoins.size + inFlightQual) >= 4 ? 1 : 0;
+
       let openSlots = state.hello.caps.max_open_positions - state.committedPositionCount();
       if (
-        openSlots > 0 &&
+        openSlots > reserveProbeSlot &&
         orders.length < maxOrders &&
         totalCostSol < P.maxExposureSol * sizeScale &&
         drawdown < 0.35
@@ -609,12 +633,12 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
         candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0));
 
         for (const cand of candidates) {
-          if (openSlots <= 0 || orders.length >= maxOrders) break;
+          if (openSlots <= reserveProbeSlot || orders.length >= maxOrders) break;
           const c = coins.get(cand.mint)!;
           const reserveCap = (state.maxBuyLamports(cand.mint) * RESERVE_CAP_MARGIN_NUM) / RESERVE_CAP_MARGIN_DEN;
           const targetLamports = BigInt(Math.floor(cand.stakeSol * sizeScale * 1e9));
           const amount = reserveCap < targetLamports ? reserveCap : targetLamports;
-          if (amount < MIN_ORDER_LAMPORTS || freeCash < amount + txFee) continue;
+          if (amount < MIN_ORDER_LAMPORTS || freeCash < amount + txFee + MIN_CASH_RESERVE_LAMPORTS) continue;
 
           orders.push({ side: 'buy', mint: cand.mint, quote_lamports: amount, max_slippage_bps: P.buySlippageBps });
           freeCash -= amount + txFee;
@@ -639,16 +663,11 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
 
       // 6. Time-paced smart guardrail backfill (guarantees >= 20 qualifying >= 0.01 SOL coins per 6h)
       if (openSlots > 0 && orders.length < maxOrders) {
-        const elapsedSecs =
-          firstBlockTime !== null && lastBlockTime !== null
-            ? Math.max(0, lastBlockTime - firstBlockTime)
-            : Math.max(0, (slot - firstSlot) * 0.4);
-        const dueCoins = Math.floor(P.targetQualCoins * Math.min(1, elapsedSecs / P.paceWindowSecs));
-        let inFlightQual = 0;
+        let curInFlightQual = 0;
         for (const pm of posMeta.values()) {
-          if (pm.targetSol >= 0.0105) inFlightQual++;
+          if (pm.targetSol >= 0.0105) curInFlightQual++;
         }
-        if (qualifiedCoins.size + inFlightQual < dueCoins) {
+        if (qualifiedCoins.size + curInFlightQual < dueCoins) {
           let bestMint: Pubkey | null = null;
           let bestScore = -1e9;
           for (const mint of touched) {
